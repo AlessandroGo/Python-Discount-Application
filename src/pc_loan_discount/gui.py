@@ -1,16 +1,29 @@
-"""Tkinter desktop GUI for PC loan discounting, SA import tax, and component trend analysis."""
+"""Tkinter desktop interface: market outlook, build and loan inputs, and the verdict."""
 
 from __future__ import annotations
 
+import math
 import tkinter as tk
+import webbrowser
 from dataclasses import dataclass, replace
-from tkinter import messagebox, ttk
+from datetime import date
+from tkinter import ttk
 from typing import Literal
 
-from pc_loan_discount.calculator import analyze_pc_loan
+from pc_loan_discount import theme as ui
+from pc_loan_discount.calculator import (
+    analyze_pc_loan,
+    buy_now_advantage,
+    is_close_call,
+    is_small_gap,
+    waiting_cost_curve,
+)
 from pc_loan_discount.models import (
     CURRENCY_PROFILES,
+    MARKET_OUTLOOK_DATE,
+    MARKET_OUTLOOK_MONTHS,
     MARKET_PRESETS,
+    MARKET_SIGNALS,
     AnalysisInputs,
     AnalysisResult,
     ComponentItem,
@@ -18,16 +31,19 @@ from pc_loan_discount.models import (
     CurrencyCode,
     ImportTaxConfig,
     InterestType,
+    MarketSignal,
     format_currency,
+    market_outlook_is_stale,
     scale_components_for_currency,
 )
 
 type _Anchor = Literal["w", "e", "center"]
+type _Column = tuple[str, int, _Anchor]
 
 _INTEREST_LABELS: dict[str, InterestType] = {
-    "Simple Interest": InterestType.SIMPLE,
-    "Compound (Amortized Monthly)": InterestType.COMPOUND_AMORTIZED,
-    "Compound (Lump Sum at End)": InterestType.COMPOUND_LUMP_SUM,
+    "Monthly payments (compound)": InterestType.COMPOUND_AMORTIZED,
+    "Simple interest": InterestType.SIMPLE,
+    "One payment at the end (compound)": InterestType.COMPOUND_LUMP_SUM,
 }
 
 _COMPOUNDING_LABELS: dict[str, CompoundingFrequency] = {
@@ -43,6 +59,32 @@ _CURRENCY_LABELS: dict[str, CurrencyCode] = {
 }
 
 _SENSITIVITY_RATES: tuple[float, ...] = (0.0, 6.0, 10.0, 12.5, 15.5, 18.5, 22.0, 27.5)
+_RECALCULATE_DELAY_MS = 250
+_MIN_CHART_MONTHS = 24
+
+
+def _money(amount: float, currency: CurrencyCode, *, signed: bool = False) -> str:
+    """Format money without cents for headline figures."""
+    return format_currency(round(amount), currency, signed=signed).removesuffix(".00")
+
+
+def _trend_text(pct: float) -> str:
+    """Pair a trend with an arrow so direction never depends on colour."""
+    arrow = "▲" if pct > 0.0 else "▼" if pct < 0.0 else "■"
+    return f"{arrow} {pct:+.0f}%"
+
+
+def _tick_step(span: float) -> float:
+    """Return a round axis step (1, 2, or 5 times a power of ten) giving about four ticks."""
+    magnitude = 10.0 ** math.floor(math.log10(span / 3.0))
+    return next(
+        (unit * magnitude for unit in (1.0, 2.0, 5.0) if unit * magnitude >= span / 3.0),
+        10.0 * magnitude,
+    )
+
+
+def _months(count: int) -> str:
+    return f"{count} month" if count == 1 else f"{count} months"
 
 
 @dataclass
@@ -55,20 +97,37 @@ class _ComponentRowWidgets:
     trend_var: tk.StringVar
 
 
+@dataclass(frozen=True, slots=True)
+class _ChartData:
+    """Everything the cost chart needs to redraw itself on resize or hover."""
+
+    curve: tuple[float, ...]
+    loan_cost: float
+    wait_months: int
+    currency: CurrencyCode
+
+
 class PCLoanDiscountApp:
-    """Desktop application comparing a financed PC build against projected landed costs."""
+    """Desktop application comparing a financed PC build against waiting to buy."""
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("PC Loan & Component Trend Discount Calculator (South Africa / Multi-FX)")
-        self.root.geometry("1240x830")
-        self.root.minsize(1040, 700)
+        self.root.title("PC Loan Discount")
+        self._theme = ui.apply_theme(root)
+        px = self._theme.px
+        width = min(px(1280), root.winfo_screenwidth())
+        height = min(px(880), root.winfo_screenheight() - px(80))
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(min(px(1120), width), min(px(720), height))
 
         self._component_rows: list[_ComponentRowWidgets] = []
+        self._pending_calculation: str | None = None
+        self._chart_data: _ChartData | None = None
+        self._stat_vars: dict[str, tk.StringVar] = {}
         default_profile = CURRENCY_PROFILES[CurrencyCode.ZAR]
         default_tax = default_profile.default_import_tax
 
-        # Currency & locale variables
+        # Currency and tax inputs
         self._currency_label_var = tk.StringVar(value=default_profile.name)
         self._tax_enabled_var = tk.BooleanVar(value=default_tax.enabled)
         self._vat_pct_var = tk.StringVar(value=f"{default_tax.vat_pct:.1f}")
@@ -80,9 +139,9 @@ class PCLoanDiscountApp:
         )
         self._tax_note_var = tk.StringVar(value=default_profile.tax_note)
 
-        # Loan & discounting input variables
-        self._interest_label_var = tk.StringVar(value="Compound (Amortized Monthly)")
-        self._compounding_label_var = tk.StringVar(value="Monthly (12/yr)")
+        # Loan inputs
+        self._interest_label_var = tk.StringVar(value=next(iter(_INTEREST_LABELS)))
+        self._compounding_label_var = tk.StringVar(value=next(iter(_COMPOUNDING_LABELS)))
         self._simple_lump_sum_var = tk.BooleanVar(value=False)
         self._loan_rate_var = tk.StringVar(value=f"{default_profile.default_loan_rate_pct:.1f}")
         self._term_months_var = tk.StringVar(value="12")
@@ -95,17 +154,18 @@ class PCLoanDiscountApp:
         self._early_use_var = tk.StringVar(value="0")
         self._preset_var = tk.StringVar(value=MARKET_PRESETS[0].name)
         self._preset_desc_var = tk.StringVar(value=MARKET_PRESETS[0].description)
-        self._status_var = tk.StringVar(value="")
 
-        # Dynamic currency-labeled headers
+        # Labels that name the current currency
         self._down_lbl_var = tk.StringVar()
         self._early_lbl_var = tk.StringVar()
         self._ship_lbl_var = tk.StringVar()
         self._price_hdr_var = tk.StringVar()
 
-        # Verdict display variables
-        self._verdict_title_var = tk.StringVar(value="Enter inputs and click Calculate")
-        self._verdict_sub_var = tk.StringVar(value="")
+        # Results
+        self._status_var = tk.StringVar()
+        self._verdict_title_var = tk.StringVar()
+        self._verdict_sub_var = tk.StringVar()
+        self._verdict_note_var = tk.StringVar()
 
         self._build_ui()
         self._update_currency_labels(CurrencyCode.ZAR)
@@ -113,338 +173,409 @@ class PCLoanDiscountApp:
         self._on_interest_type_change()
         self._on_sync_wait_toggle()
         self._on_tax_toggle()
+        self._watch_inputs()
         self.calculate()
 
     def _current_currency(self) -> CurrencyCode:
         return _CURRENCY_LABELS[self._currency_label_var.get()]
 
-    def _build_ui(self) -> None:
-        style = ttk.Style()
-        if "clam" in style.theme_names():
-            style.theme_use("clam")
+    # Layout
 
-        outer = ttk.Frame(self.root, padding=10)
+    def _build_ui(self) -> None:
+        px = self._theme.px
+        outer = ttk.Frame(self.root, style="App.TFrame", padding=px(16))
         outer.pack(fill=tk.BOTH, expand=True)
 
-        # Top verdict banner
-        self._verdict_frame = tk.Frame(outer, bg="#1e293b", padx=16, pady=10)
-        self._verdict_frame.pack(fill=tk.X, pady=(0, 8))
-
-        self._verdict_title_lbl = tk.Label(
-            self._verdict_frame,
-            textvariable=self._verdict_title_var,
-            font=("Segoe UI", 13, "bold"),
-            fg="#ffffff",
-            bg="#1e293b",
-            anchor="w",
-        )
-        self._verdict_title_lbl.pack(fill=tk.X)
-
-        self._verdict_sub_lbl = tk.Label(
-            self._verdict_frame,
-            textvariable=self._verdict_sub_var,
-            font=("Segoe UI", 9),
-            fg="#e2e8f0",
-            bg="#1e293b",
-            anchor="w",
-        )
-        self._verdict_sub_lbl.pack(fill=tk.X, pady=(3, 0))
-
-        # Main horizontal split
-        body = ttk.Frame(outer)
-        body.pack(fill=tk.BOTH, expand=True)
-        body.columnconfigure(0, weight=4)
-        body.columnconfigure(1, weight=6)
-        body.rowconfigure(0, weight=1)
-
-        left_panel = ttk.Frame(body, padding=(0, 0, 8, 0))
-        right_panel = ttk.Frame(body, padding=(8, 0, 0, 0))
-        left_panel.grid(row=0, column=0, sticky="nsew")
-        right_panel.grid(row=0, column=1, sticky="nsew")
-
-        self._build_left_inputs(left_panel)
-        self._build_right_outputs(right_panel)
-
-    def _build_left_inputs(self, parent: ttk.Frame) -> None:
-        # 1. Currency & Import Tax / FX group
-        locale_box = ttk.LabelFrame(parent, text="Locale, Import Tax & FX", padding=8)
-        locale_box.pack(fill=tk.X, pady=(0, 8))
-        locale_box.columnconfigure(1, weight=1)
-        locale_box.columnconfigure(3, weight=1)
-
-        ttk.Label(locale_box, text="Currency:").grid(row=0, column=0, sticky="w", pady=2)
+        header = ttk.Frame(outer, style="App.TFrame")
+        header.pack(fill=tk.X, pady=(0, px(12)))
+        ttk.Label(header, text="Build now or wait?", style="AppTitle.TLabel").pack(side=tk.LEFT)
         currency_cb = ttk.Combobox(
-            locale_box,
+            header,
             textvariable=self._currency_label_var,
-            values=list(_CURRENCY_LABELS.keys()),
+            values=list(_CURRENCY_LABELS),
             state="readonly",
+            width=26,
         )
-        currency_cb.grid(row=0, column=1, columnspan=3, sticky="ew", padx=(6, 0), pady=2)
+        currency_cb.pack(side=tk.RIGHT)
+        ttk.Label(header, textvariable=self._status_var, style="Error.TLabel").pack(
+            side=tk.RIGHT, padx=px(16)
+        )
         currency_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_currency_change())
 
-        ttk.Checkbutton(
-            locale_box,
-            text="Apply import tax & clearance (uncheck if prices already include VAT)",
-            variable=self._tax_enabled_var,
-            command=self._on_tax_toggle,
-        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(3, 2))
+        self._build_market_strip(outer)
 
-        ttk.Label(locale_box, text="Import VAT (%):").grid(row=2, column=0, sticky="w", pady=2)
-        self._vat_entry = ttk.Entry(locale_box, textvariable=self._vat_pct_var, width=8)
-        self._vat_entry.grid(row=2, column=1, sticky="ew", padx=(4, 8), pady=2)
+        body = ttk.Frame(outer, style="App.TFrame")
+        body.pack(fill=tk.BOTH, expand=True, pady=(px(12), 0))
+        body.columnconfigure(0, minsize=px(410))
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
 
-        ttk.Label(locale_box, text="ATV Uplift (%):").grid(row=2, column=2, sticky="w", pady=2)
-        self._uplift_entry = ttk.Entry(locale_box, textvariable=self._uplift_pct_var, width=8)
-        self._uplift_entry.grid(row=2, column=3, sticky="ew", padx=(4, 0), pady=2)
+        inputs = ttk.Frame(body, style="App.TFrame")
+        inputs.grid(row=0, column=0, sticky="nsew", padx=(0, px(12)))
+        self._build_inputs(inputs)
+        results = ttk.Frame(body, style="App.TFrame")
+        results.grid(row=0, column=1, sticky="nsew")
+        self._build_results(results)
 
-        ttk.Label(locale_box, text="Customs Duty (%):").grid(row=3, column=0, sticky="w", pady=2)
-        self._duty_entry = ttk.Entry(locale_box, textvariable=self._duty_pct_var, width=8)
-        self._duty_entry.grid(row=3, column=1, sticky="ew", padx=(4, 8), pady=2)
-
-        ttk.Label(locale_box, textvariable=self._ship_lbl_var).grid(
-            row=3, column=2, sticky="w", pady=2
+    def _build_market_strip(self, parent: ttk.Frame) -> None:
+        px = self._theme.px
+        checked = f"{MARKET_OUTLOOK_DATE.day} {MARKET_OUTLOOK_DATE:%b %Y}"
+        note = (
+            f"Where part prices may be in {MARKET_OUTLOOK_MONTHS} months. Our estimates, before "
+            f"tax and currency moves, from sources checked {checked}."
         )
-        self._ship_entry = ttk.Entry(locale_box, textvariable=self._shipping_fee_var, width=8)
-        self._ship_entry.grid(row=3, column=3, sticky="ew", padx=(4, 0), pady=2)
+        if market_outlook_is_stale(date.today()):
+            note += " This research is getting old, so check the sources before relying on it."
+        ttk.Label(parent, text=note, style="AppMuted.TLabel").pack(anchor="w", pady=(0, px(6)))
 
-        ttk.Label(locale_box, text="FX Weakening (%/yr):").grid(row=4, column=0, sticky="w", pady=2)
-        fx_entry = ttk.Entry(locale_box, textvariable=self._fx_depreciation_var, width=8)
-        fx_entry.grid(row=4, column=1, sticky="ew", padx=(4, 8), pady=2)
+        strip = tk.Frame(parent, bg=ui.LINE)
+        strip.pack(fill=tk.X)
+        for column, signal in enumerate(MARKET_SIGNALS):
+            strip.columnconfigure(column, weight=1, uniform="signal")
+            cell = ttk.Frame(strip, padding=(px(12), px(10)))
+            cell.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 1, 0))
+            self._build_signal(cell, signal)
 
+    def _build_signal(self, cell: ttk.Frame, signal: MarketSignal) -> None:
+        px = self._theme.px
+        top = ttk.Frame(cell)
+        top.pack(fill=tk.X)
+        ttk.Label(top, text=signal.part, style="PartName.TLabel").pack(side=tk.LEFT)
+        direction = "Up" if signal.estimate_pct > 0.0 else "Down"
         ttk.Label(
-            locale_box,
-            textvariable=self._tax_note_var,
-            foreground="#475569",
-            wraplength=420,
-            font=("Segoe UI", 8),
-        ).grid(row=5, column=0, columnspan=4, sticky="w", pady=(2, 0))
+            top, text=_trend_text(signal.estimate_pct), style=f"{direction}.Estimate.TLabel"
+        ).pack(side=tk.RIGHT)
+        headline = ttk.Label(cell, text=signal.headline)
+        headline.pack(fill=tk.X, pady=(px(2), 0))
+        ttk.Button(
+            cell,
+            text=signal.source_name,
+            style="Link.TButton",
+            cursor="hand2",
+            command=lambda: webbrowser.open(signal.source_url),
+        ).pack(side=tk.BOTTOM, anchor="w", pady=(px(4), 0))
+        evidence = ttk.Label(cell, text=signal.evidence, style="Muted.TLabel")
+        evidence.pack(fill=tk.X, pady=(px(2), 0))
 
-        for entry in (
-            self._vat_entry,
-            self._uplift_entry,
-            self._duty_entry,
-            self._ship_entry,
-            fx_entry,
+        def rewrap(event: tk.Event[tk.Misc]) -> None:
+            wrap = max(event.width - px(34), px(80))
+            headline.config(wraplength=wrap)
+            evidence.config(wraplength=wrap)
+
+        cell.bind("<Configure>", rewrap)
+
+    def _build_inputs(self, parent: ttk.Frame) -> None:
+        px = self._theme.px
+        notebook = ttk.Notebook(parent)
+        notebook.pack(fill=tk.BOTH, expand=True)
+        for title, build in (
+            ("Parts", self._build_parts_tab),
+            ("Loan", self._build_loan_tab),
+            ("Tax and currency", self._build_tax_tab),
         ):
-            entry.bind("<Return>", lambda _e: self.calculate())
+            tab = ttk.Frame(notebook, padding=px(14))
+            notebook.add(tab, text=title)
+            build(tab)
 
-        # 2. Loan parameters group
-        loan_box = ttk.LabelFrame(parent, text="Loan & Discounting Parameters", padding=8)
-        loan_box.pack(fill=tk.X, pady=(0, 8))
-        loan_box.columnconfigure(1, weight=1)
-        loan_box.columnconfigure(3, weight=1)
-
-        ttk.Label(loan_box, text="Interest Method:").grid(row=0, column=0, sticky="w", pady=2)
-        interest_cb = ttk.Combobox(
-            loan_box,
-            textvariable=self._interest_label_var,
-            values=list(_INTEREST_LABELS.keys()),
-            state="readonly",
-        )
-        interest_cb.grid(row=0, column=1, columnspan=3, sticky="ew", padx=(6, 0), pady=2)
-        interest_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_interest_type_change())
-
-        ttk.Label(loan_box, text="Compounding:").grid(row=1, column=0, sticky="w", pady=2)
-        self._compounding_cb = ttk.Combobox(
-            loan_box,
-            textvariable=self._compounding_label_var,
-            values=list(_COMPOUNDING_LABELS.keys()),
-            state="readonly",
-        )
-        self._compounding_cb.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(6, 0), pady=2)
-
-        self._simple_lump_chk = ttk.Checkbutton(
-            loan_box,
-            text="Pay simple interest as single lump sum at maturity",
-            variable=self._simple_lump_sum_var,
-        )
-        self._simple_lump_chk.grid(row=2, column=0, columnspan=4, sticky="w", pady=2)
-
-        ttk.Label(loan_box, text="Loan APR (%):").grid(row=3, column=0, sticky="w", pady=2)
-        apr_entry = ttk.Entry(loan_box, textvariable=self._loan_rate_var, width=9)
-        apr_entry.grid(row=3, column=1, sticky="ew", padx=(4, 8), pady=2)
-
-        ttk.Label(loan_box, text="Term (months):").grid(row=3, column=2, sticky="w", pady=2)
-        term_entry = ttk.Entry(loan_box, textvariable=self._term_months_var, width=9)
-        term_entry.grid(row=3, column=3, sticky="ew", padx=(4, 0), pady=2)
-
-        ttk.Label(loan_box, textvariable=self._down_lbl_var).grid(
-            row=4, column=0, sticky="w", pady=2
-        )
-        down_entry = ttk.Entry(loan_box, textvariable=self._down_payment_var, width=9)
-        down_entry.grid(row=4, column=1, sticky="ew", padx=(4, 8), pady=2)
-
-        ttk.Label(loan_box, text="Discount Rate (%/yr):").grid(row=4, column=2, sticky="w", pady=2)
-        disc_entry = ttk.Entry(loan_box, textvariable=self._discount_rate_var, width=9)
-        disc_entry.grid(row=4, column=3, sticky="ew", padx=(4, 0), pady=2)
-
-        ttk.Label(loan_box, textvariable=self._early_lbl_var).grid(
-            row=5, column=0, sticky="w", pady=2
-        )
-        early_entry = ttk.Entry(loan_box, textvariable=self._early_use_var, width=9)
-        early_entry.grid(row=5, column=1, sticky="ew", padx=(4, 8), pady=2)
-
-        wait_frame = ttk.Frame(loan_box)
-        wait_frame.grid(row=5, column=2, columnspan=2, sticky="ew", pady=2)
-        ttk.Checkbutton(
-            wait_frame,
-            text="Wait=Term",
-            variable=self._sync_wait_var,
-            command=self._on_sync_wait_toggle,
-        ).pack(side=tk.LEFT)
-        self._wait_entry = ttk.Entry(wait_frame, textvariable=self._wait_months_var, width=5)
-        self._wait_entry.pack(side=tk.LEFT, padx=(4, 0), fill=tk.X, expand=True)
-
-        for entry in (apr_entry, term_entry, down_entry, disc_entry, early_entry, self._wait_entry):
-            entry.bind("<Return>", lambda _e: self.calculate())
-
-        # 3. PC components & trends group
-        comp_box = ttk.LabelFrame(
-            parent, text="PC Build Components & Global Price Trends", padding=8
-        )
-        comp_box.pack(fill=tk.BOTH, expand=True)
-
-        preset_row = ttk.Frame(comp_box)
-        preset_row.pack(fill=tk.X, pady=(0, 3))
-        ttk.Label(preset_row, text="Trend Preset:").pack(side=tk.LEFT)
+    def _build_parts_tab(self, tab: ttk.Frame) -> None:
+        px = self._theme.px
+        ttk.Label(tab, text="Price scenario", style="Muted.TLabel").pack(anchor="w")
         preset_cb = ttk.Combobox(
-            preset_row,
+            tab,
             textvariable=self._preset_var,
             values=[preset.name for preset in MARKET_PRESETS],
             state="readonly",
-            width=24,
         )
-        preset_cb.pack(side=tk.LEFT, padx=(6, 0), fill=tk.X, expand=True)
+        preset_cb.pack(fill=tk.X, pady=(px(3), px(4)))
         preset_cb.bind("<<ComboboxSelected>>", lambda _e: self._load_preset(self._preset_var.get()))
-
         ttk.Label(
-            comp_box,
-            textvariable=self._preset_desc_var,
-            foreground="#475569",
-            wraplength=420,
-            font=("Segoe UI", 8),
-        ).pack(fill=tk.X, pady=(0, 4))
+            tab, textvariable=self._preset_desc_var, style="Muted.TLabel", wraplength=px(370)
+        ).pack(fill=tk.X, pady=(0, px(12)))
 
-        header = ttk.Frame(comp_box)
-        header.pack(fill=tk.X, pady=(0, 3))
-        ttk.Label(header, text="Component", width=21).pack(side=tk.LEFT)
-        ttk.Label(header, textvariable=self._price_hdr_var, width=11).pack(
-            side=tk.LEFT, padx=(4, 0)
-        )
-        ttk.Label(header, text="Trend (%/yr)", width=11).pack(side=tk.LEFT, padx=(4, 0))
-
-        self._rows_container = ttk.Frame(comp_box)
-        self._rows_container.pack(fill=tk.BOTH, expand=True)
-
-        btn_row = ttk.Frame(comp_box)
-        btn_row.pack(fill=tk.X, pady=(6, 0))
-        ttk.Button(btn_row, text="+ Add Component", command=self._add_blank_component).pack(
-            side=tk.LEFT
-        )
-        ttk.Button(btn_row, text="Calculate", command=self.calculate).pack(side=tk.RIGHT)
-
-        ttk.Label(parent, textvariable=self._status_var, foreground="#b91c1c").pack(
-            fill=tk.X, pady=(4, 0)
+        ttk.Button(tab, text="Add part", command=self._add_blank_component).pack(
+            side=tk.BOTTOM, anchor="w", pady=(px(8), 0)
         )
 
-    def _build_right_outputs(self, parent: ttk.Frame) -> None:
-        summary_box = ttk.LabelFrame(parent, text="Discounted Comparison Summary", padding=8)
-        summary_box.pack(fill=tk.X, pady=(0, 8))
-
-        self._summary_tree = ttk.Treeview(
-            summary_box,
-            columns=("metric", "loan", "wait"),
-            show="headings",
-            height=7,
+        header = ttk.Frame(tab)
+        header.pack(fill=tk.X)
+        self._configure_part_columns(header)
+        ttk.Label(header, text="Part", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(header, textvariable=self._price_hdr_var, style="Muted.TLabel").grid(
+            row=0, column=1, sticky="w", padx=(px(6), 0)
         )
-        self._summary_tree.heading("metric", text="Metric")
-        self._summary_tree.heading("loan", text="Buy Now (Loan)")
-        self._summary_tree.heading("wait", text="Wait & Buy Later")
-        self._summary_tree.column("metric", width=230, anchor="w")
-        self._summary_tree.column("loan", width=185, anchor="e")
-        self._summary_tree.column("wait", width=185, anchor="e")
-        self._summary_tree.pack(fill=tk.X)
+        ttk.Label(header, text="% a year", style="Muted.TLabel").grid(
+            row=0, column=2, sticky="w", padx=(px(6), 0)
+        )
 
-        self._chart_canvas = tk.Canvas(parent, height=90, bg="#f8fafc", highlightthickness=1)
-        self._chart_canvas.pack(fill=tk.X, pady=(0, 8))
+        # A scrolling list, so long builds never push the button off screen.
+        holder = ttk.Frame(tab)
+        holder.pack(fill=tk.BOTH, expand=True)
+        canvas = tk.Canvas(holder, bg=ui.PANEL, highlightthickness=0, height=px(120))
+        # typeshed types tk.YView.yview with `*args: Any`
+        scroll = ttk.Scrollbar(holder, orient=tk.VERTICAL, command=canvas.yview)  # pyright: ignore
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._rows_container = ttk.Frame(canvas)
+        window = canvas.create_window(0, 0, anchor="nw", window=self._rows_container)
+
+        def refit(_event: object) -> None:
+            canvas.itemconfigure(window, width=canvas.winfo_width())
+            content = self._rows_container.winfo_reqheight()
+            canvas.configure(scrollregion=(0, 0, 0, content))
+            if content > canvas.winfo_height():
+                scroll.pack(side=tk.RIGHT, fill=tk.Y)
+            else:
+                scroll.pack_forget()
+
+        canvas.bind("<Configure>", refit)
+        self._rows_container.bind("<Configure>", refit)
+
+    def _configure_part_columns(self, frame: ttk.Frame) -> None:
+        px = self._theme.px
+        frame.columnconfigure(0, weight=1)
+        frame.columnconfigure(1, minsize=px(88))
+        frame.columnconfigure(2, minsize=px(72))
+        frame.columnconfigure(3, minsize=px(34))
+
+    def _build_loan_tab(self, tab: ttk.Frame) -> None:
+        px = self._theme.px
+        tab.columnconfigure((0, 1), weight=1, uniform="field")
+        self._add_field(tab, 0, 0, "Interest (% APR)", self._loan_rate_var)
+        self._add_field(tab, 0, 1, "Loan length (months)", self._term_months_var)
+        self._add_field(tab, 2, 0, self._down_lbl_var, self._down_payment_var)
+        self._wait_entry = self._add_field(
+            tab, 2, 1, "Wait before buying (months)", self._wait_months_var
+        )
+        ttk.Checkbutton(
+            tab,
+            text="Wait as long as the loan runs",
+            variable=self._sync_wait_var,
+            command=self._on_sync_wait_toggle,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, px(12)))
+        self._add_field(tab, 5, 0, "Return on savings (% a year)", self._discount_rate_var)
+        self._add_field(tab, 5, 1, self._early_lbl_var, self._early_use_var)
+
+        interest_cb = self._add_choice(
+            tab, 7, "Repayment", self._interest_label_var, list(_INTEREST_LABELS)
+        )
+        interest_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_interest_type_change())
+        self._compounding_cb = self._add_choice(
+            tab, 9, "Compounding", self._compounding_label_var, list(_COMPOUNDING_LABELS)
+        )
+        self._simple_lump_chk = ttk.Checkbutton(
+            tab,
+            text="Pay simple interest in one payment at the end",
+            variable=self._simple_lump_sum_var,
+        )
+        self._simple_lump_chk.grid(row=11, column=0, columnspan=2, sticky="w")
+
+    def _build_tax_tab(self, tab: ttk.Frame) -> None:
+        px = self._theme.px
+        tab.columnconfigure((0, 1), weight=1, uniform="field")
+        ttk.Checkbutton(
+            tab,
+            text="Add import tax and shipping",
+            variable=self._tax_enabled_var,
+            command=self._on_tax_toggle,
+        ).grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(
+            tab,
+            text="Turn this off if your part prices are local shelf prices.",
+            style="Muted.TLabel",
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, px(12)))
+        self._tax_entries = (
+            self._add_field(tab, 2, 0, "VAT or sales tax (%)", self._vat_pct_var),
+            self._add_field(tab, 2, 1, "Customs uplift (%)", self._uplift_pct_var),
+            self._add_field(tab, 4, 0, "Customs duty (%)", self._duty_pct_var),
+            self._add_field(tab, 4, 1, self._ship_lbl_var, self._shipping_fee_var),
+        )
+        self._add_field(tab, 6, 0, "Currency weakening (% a year)", self._fx_depreciation_var)
+        ttk.Label(
+            tab, textvariable=self._tax_note_var, style="Muted.TLabel", wraplength=px(370)
+        ).grid(row=8, column=0, columnspan=2, sticky="w")
+
+    def _add_field(
+        self,
+        parent: ttk.Frame,
+        row: int,
+        column: int,
+        label: str | tk.StringVar,
+        variable: tk.StringVar,
+    ) -> ttk.Entry:
+        """Add a label above an entry in a two-column form and return the entry."""
+        px = self._theme.px
+        pad = (0, px(6)) if column == 0 else (px(6), 0)
+        lbl = ttk.Label(parent, style="Muted.TLabel")
+        if isinstance(label, tk.StringVar):
+            lbl.config(textvariable=label)
+        else:
+            lbl.config(text=label)
+        lbl.grid(row=row, column=column, sticky="w", padx=pad)
+        entry = ttk.Entry(parent, textvariable=variable, width=10, font=self._theme.font())
+        entry.grid(row=row + 1, column=column, sticky="ew", padx=pad, pady=(px(3), px(12)))
+        return entry
+
+    def _add_choice(
+        self, parent: ttk.Frame, row: int, label: str, variable: tk.StringVar, values: list[str]
+    ) -> ttk.Combobox:
+        """Add a full-width labelled dropdown and return it."""
+        px = self._theme.px
+        ttk.Label(parent, text=label, style="Muted.TLabel").grid(row=row, column=0, sticky="w")
+        combo = ttk.Combobox(parent, textvariable=variable, values=values, state="readonly")
+        combo.grid(row=row + 1, column=0, columnspan=2, sticky="ew", pady=(px(3), px(12)))
+        return combo
+
+    def _build_results(self, parent: ttk.Frame) -> None:
+        px = self._theme.px
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(1, weight=1, minsize=px(160))
+        parent.rowconfigure(2, weight=3, minsize=px(120))
+        verdict = ttk.Frame(parent, padding=(px(16), px(12)))
+        verdict.grid(row=0, column=0, sticky="ew")
+        ttk.Label(verdict, textvariable=self._verdict_title_var, style="Verdict.TLabel").pack(
+            anchor="w"
+        )
+        subtitle = ttk.Label(verdict, textvariable=self._verdict_sub_var)
+        subtitle.pack(anchor="w")
+        note = ttk.Label(verdict, textvariable=self._verdict_note_var, style="Muted.TLabel")
+        note.pack(anchor="w", pady=(px(2), 0))
+
+        def rewrap(event: tk.Event[tk.Misc]) -> None:
+            subtitle.config(wraplength=event.width - px(36))
+            note.config(wraplength=event.width - px(36))
+
+        verdict.bind("<Configure>", rewrap)
+
+        stats = ttk.Frame(verdict)
+        stats.pack(fill=tk.X, pady=(px(10), 0))
+        for column, name in enumerate(
+            ("PC price today", "Monthly payment", "Loan interest", "Break-even APR")
+        ):
+            stats.columnconfigure(column, weight=1, uniform="stat")
+            ttk.Label(stats, text=name, style="Muted.TLabel").grid(row=0, column=column, sticky="w")
+            self._stat_vars[name] = tk.StringVar()
+            ttk.Label(stats, textvariable=self._stat_vars[name], style="StatValue.TLabel").grid(
+                row=1, column=column, sticky="w"
+            )
+
+        self._chart_canvas = tk.Canvas(
+            parent, height=px(180), bg=ui.PANEL, highlightthickness=0, cursor="crosshair"
+        )
+        self._chart_canvas.grid(row=1, column=0, sticky="nsew", pady=px(12))
+        self._chart_canvas.bind("<Configure>", lambda _e: self._draw_chart())
+        self._chart_canvas.bind("<Motion>", lambda e: self._draw_chart(hover_x=e.x))
+        self._chart_canvas.bind("<Leave>", lambda _e: self._draw_chart())
 
         notebook = ttk.Notebook(parent)
-        notebook.pack(fill=tk.BOTH, expand=True)
+        notebook.grid(row=2, column=0, sticky="nsew")
+        self._comp_tree = self._add_table(
+            notebook,
+            "Part by part",
+            (
+                ("Part", 145, "w"),
+                ("Today", 75, "e"),
+                ("Trend", 55, "e"),
+                ("After waiting", 90, "e"),
+                ("Change", 75, "e"),
+                ("Cheaper option", 135, "e"),
+            ),
+        )
+        self._summary_tree = self._add_table(
+            notebook,
+            "Cost breakdown",
+            (("", 230, "w"), ("Buy now with loan", 160, "e"), ("Wait and pay cash", 160, "e")),
+        )
+        self._sched_tree = self._add_table(
+            notebook,
+            "Loan schedule",
+            (
+                ("Month", 50, "e"),
+                ("Payment", 90, "e"),
+                ("Interest", 90, "e"),
+                ("Principal", 90, "e"),
+                ("Balance", 100, "e"),
+                ("In today's money", 110, "e"),
+            ),
+        )
+        self._sens_tree = self._add_table(
+            notebook,
+            "If your rate changes",
+            (
+                ("Loan APR", 70, "e"),
+                ("Monthly payment", 115, "e"),
+                ("Loan cost today", 115, "e"),
+                ("Buying now saves", 120, "e"),
+                ("Cheaper option", 110, "e"),
+            ),
+        )
 
-        # Tab 1: Component projections
-        comp_tab = ttk.Frame(notebook, padding=6)
-        notebook.add(comp_tab, text="Component Forecast")
-        self._comp_tree = ttk.Treeview(
-            comp_tab,
-            columns=("name", "base", "landed", "trend", "future", "delta", "pv"),
-            show="headings",
-        )
-        comp_cols: tuple[tuple[str, str, int, _Anchor], ...] = (
-            ("name", "Component", 145, "w"),
-            ("base", "Base Today", 85, "e"),
-            ("landed", "Landed Today", 92, "e"),
-            ("trend", "Trend/yr", 68, "e"),
-            ("future", "Future Landed", 95, "e"),
-            ("delta", "Change", 85, "e"),
-            ("pv", "Discounted PV", 95, "e"),
-        )
-        for col, heading, width, anchor in comp_cols:
-            self._comp_tree.heading(col, text=heading)
-            self._comp_tree.column(col, width=width, anchor=anchor)
-        self._comp_tree.pack(fill=tk.BOTH, expand=True)
-
-        # Tab 2: Payment & discount schedule
-        sched_tab = ttk.Frame(notebook, padding=6)
-        notebook.add(sched_tab, text="Loan Schedule")
-        sched_scroll = ttk.Scrollbar(sched_tab, orient=tk.VERTICAL)
-        self._sched_tree = ttk.Treeview(
-            sched_tab,
-            columns=("month", "payment", "interest", "principal", "balance", "pv"),
-            show="headings",
-            yscrollcommand=sched_scroll.set,
-        )
+    def _add_table(
+        self, notebook: ttk.Notebook, title: str, columns: tuple[_Column, ...]
+    ) -> ttk.Treeview:
+        """Add a scrollable table tab whose columns are `(heading, width, anchor)`."""
+        px = self._theme.px
+        tab = ttk.Frame(notebook, padding=(px(8), px(4)))
+        notebook.add(tab, text=title)
+        ids = [f"c{index}" for index in range(len(columns))]
+        tree = ttk.Treeview(tab, columns=ids, show="headings", height=4)
         # typeshed types tk.YView.yview with `*args: Any`
-        sched_scroll.config(command=self._sched_tree.yview)  # pyright: ignore
-        sched_cols: tuple[tuple[str, str, int, _Anchor], ...] = (
-            ("month", "Mo", 42, "e"),
-            ("payment", "Payment", 100, "e"),
-            ("interest", "Interest", 100, "e"),
-            ("principal", "Principal", 100, "e"),
-            ("balance", "Balance", 105, "e"),
-            ("pv", "Discounted PV", 110, "e"),
-        )
-        for col, heading, width, anchor in sched_cols:
-            self._sched_tree.heading(col, text=heading)
-            self._sched_tree.column(col, width=width, anchor=anchor)
-        self._sched_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        sched_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        scroll = ttk.Scrollbar(tab, orient=tk.VERTICAL, command=tree.yview)  # pyright: ignore
 
-        # Tab 3: APR sensitivity table
-        sens_tab = ttk.Frame(notebook, padding=6)
-        notebook.add(sens_tab, text="APR Sensitivity")
-        self._sens_tree = ttk.Treeview(
-            sens_tab,
-            columns=("apr", "monthly", "pv_loan", "net_npv", "verdict"),
-            show="headings",
+        def on_scroll(first: float, last: float) -> None:
+            scroll.set(first, last)
+            if float(first) <= 0.0 and float(last) >= 1.0:
+                scroll.grid_remove()
+            else:
+                scroll.grid()
+
+        tree.configure(yscrollcommand=on_scroll)
+        for column_id, (heading, width, anchor) in zip(ids, columns, strict=True):
+            tree.heading(column_id, text=heading, anchor=anchor)
+            tree.column(column_id, width=px(width), minwidth=px(50), anchor=anchor)
+        tab.rowconfigure(0, weight=1)
+        tab.columnconfigure(0, weight=1)
+        tab.columnconfigure(1, minsize=px(12))
+        tree.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        return tree
+
+    # Input behaviour
+
+    def _watch_inputs(self) -> None:
+        """Recalculate shortly after any loan, tax, or currency input changes."""
+        variables: tuple[tk.Variable, ...] = (
+            self._vat_pct_var,
+            self._uplift_pct_var,
+            self._duty_pct_var,
+            self._shipping_fee_var,
+            self._fx_depreciation_var,
+            self._interest_label_var,
+            self._compounding_label_var,
+            self._simple_lump_sum_var,
+            self._loan_rate_var,
+            self._term_months_var,
+            self._wait_months_var,
+            self._down_payment_var,
+            self._discount_rate_var,
+            self._early_use_var,
         )
-        sens_cols: tuple[tuple[str, str, int, _Anchor], ...] = (
-            ("apr", "Loan APR", 80, "e"),
-            ("monthly", "Monthly Pmt", 110, "e"),
-            ("pv_loan", "Loan Cost (PV)", 120, "e"),
-            ("net_npv", "Net Advantage (PV)", 135, "e"),
-            ("verdict", "Verdict", 105, "center"),
-        )
-        for col, heading, width, anchor in sens_cols:
-            self._sens_tree.heading(col, text=heading)
-            self._sens_tree.column(col, width=width, anchor=anchor)
-        self._sens_tree.pack(fill=tk.BOTH, expand=True)
+        for variable in variables:
+            self._watch(variable)
+
+    def _watch(self, variable: tk.Variable) -> None:
+        variable.trace_add("write", self._on_input_change)
+
+    def _on_input_change(self, _name: str, _index: str, _mode: str) -> None:
+        if self._pending_calculation is not None:
+            self.root.after_cancel(self._pending_calculation)
+        self._pending_calculation = self.root.after(_RECALCULATE_DELAY_MS, self.calculate)
 
     def _update_currency_labels(self, code: CurrencyCode) -> None:
         sym = CURRENCY_PROFILES[code].symbol
-        self._down_lbl_var.set(f"Down Payment ({sym}):")
-        self._early_lbl_var.set(f"Early-Use ({sym}/mo):")
-        self._ship_lbl_var.set(f"Ship/Clear ({sym}):")
-        self._price_hdr_var.set(f"Base ({sym})")
+        self._down_lbl_var.set(f"Deposit ({sym})")
+        self._early_lbl_var.set(f"Value of having it now ({sym}/month)")
+        self._ship_lbl_var.set(f"Shipping and clearance ({sym})")
+        self._price_hdr_var.set(f"Price ({sym})")
 
     def _on_currency_change(self) -> None:
         code = self._current_currency()
@@ -466,18 +597,14 @@ class PCLoanDiscountApp:
 
     def _on_tax_toggle(self) -> None:
         state = "normal" if self._tax_enabled_var.get() else "disabled"
-        for entry in (self._vat_entry, self._uplift_entry, self._duty_entry, self._ship_entry):
+        for entry in self._tax_entries:
             entry.config(state=state)
         self.calculate()
 
     def _on_interest_type_change(self) -> None:
-        selected = _INTEREST_LABELS[self._interest_label_var.get()]
-        if selected == InterestType.SIMPLE:
-            self._compounding_cb.config(state="disabled")
-            self._simple_lump_chk.config(state="normal")
-        else:
-            self._compounding_cb.config(state="readonly")
-            self._simple_lump_chk.config(state="disabled")
+        simple = _INTEREST_LABELS[self._interest_label_var.get()] == InterestType.SIMPLE
+        self._compounding_cb.config(state="disabled" if simple else "readonly")
+        self._simple_lump_chk.config(state="normal" if simple else "disabled")
 
     def _on_sync_wait_toggle(self) -> None:
         if self._sync_wait_var.get():
@@ -492,49 +619,40 @@ class PCLoanDiscountApp:
         self._component_rows.clear()
 
     def _add_component_row(self, item: ComponentItem) -> None:
+        px = self._theme.px
         frame = ttk.Frame(self._rows_container)
-        frame.pack(fill=tk.X, pady=2)
-
-        name_var = tk.StringVar(value=item.name)
-        price_var = tk.StringVar(value=f"{item.current_price:.0f}")
-        trend_var = tk.StringVar(value=f"{item.annual_trend_pct:+.1f}")
-
-        name_entry = ttk.Entry(frame, textvariable=name_var, width=21)
-        name_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        price_entry = ttk.Entry(frame, textvariable=price_var, width=10)
-        price_entry.pack(side=tk.LEFT, padx=(4, 0))
-        trend_entry = ttk.Entry(frame, textvariable=trend_var, width=10)
-        trend_entry.pack(side=tk.LEFT, padx=(4, 0))
-
-        row_widgets = _ComponentRowWidgets(
+        frame.pack(fill=tk.X, pady=px(3))
+        self._configure_part_columns(frame)
+        row = _ComponentRowWidgets(
             frame=frame,
-            name_var=name_var,
-            price_var=price_var,
-            trend_var=trend_var,
+            name_var=tk.StringVar(value=item.name),
+            price_var=tk.StringVar(value=f"{item.current_price:.0f}"),
+            trend_var=tk.StringVar(value=f"{item.annual_trend_pct:+.1f}"),
         )
-
-        for entry in (name_entry, price_entry, trend_entry):
-            entry.bind("<Return>", lambda _e: self.calculate())
-
+        for column, variable in enumerate((row.name_var, row.price_var, row.trend_var)):
+            ttk.Entry(frame, textvariable=variable, width=8, font=self._theme.font()).grid(
+                row=0, column=column, sticky="ew", padx=(0 if column == 0 else px(6), 0)
+            )
+            self._watch(variable)
         ttk.Button(
             frame,
             text="×",
-            width=3,
-            command=lambda rw=row_widgets: self._remove_component_row(rw),
-        ).pack(side=tk.LEFT, padx=(4, 0))
-
-        self._component_rows.append(row_widgets)
+            width=2,
+            style="Remove.TButton",
+            command=lambda: self._remove_component_row(row),
+        ).grid(row=0, column=3, sticky="e", padx=(px(6), 0))
+        self._component_rows.append(row)
 
     def _add_blank_component(self) -> None:
-        code = self._current_currency()
-        default_amt = round(1500.0 / CURRENCY_PROFILES[code].zar_per_unit, 0)
+        price = round(1500.0 / CURRENCY_PROFILES[self._current_currency()].zar_per_unit, 0)
         self._add_component_row(
-            ComponentItem(name="Other Part", current_price=default_amt, annual_trend_pct=0.0)
+            ComponentItem(name="Other part", current_price=price, annual_trend_pct=0.0)
         )
+        self.calculate()
 
     def _remove_component_row(self, target: _ComponentRowWidgets) -> None:
         if len(self._component_rows) <= 1:
-            messagebox.showwarning("Cannot Remove", "At least one PC component is required.")
+            self._status_var.set("Keep at least one part in the build.")
             return
         target.frame.destroy()
         self._component_rows.remove(target)
@@ -591,191 +709,304 @@ class PCLoanDiscountApp:
             monthly_early_use_value=float(self._early_use_var.get().strip()),
         )
 
+    # Results
+
     def calculate(self) -> None:
         """Parse inputs, run the financial engine, and refresh all output widgets."""
+        if self._pending_calculation is not None:
+            self.root.after_cancel(self._pending_calculation)
+            self._pending_calculation = None
         if not self._component_rows:
             return
         try:
             inputs = self._parse_inputs()
             result = analyze_pc_loan(inputs)
-        except ValueError as exc:
-            self._status_var.set(f"Input error: {exc}")
+            steady = analyze_pc_loan(replace(inputs, fx_annual_depreciation_pct=0.0))
+            last_month = max(_MIN_CHART_MONTHS, result.wait_months)
+            curve = waiting_cost_curve(inputs, last_month)
+        except (ValueError, OverflowError) as exc:
+            self._status_var.set(f"Results not updated. {self._explain_error(exc)}")
             return
 
         self._status_var.set("")
-        self._render_verdict(result)
-        self._render_summary(result)
-        self._render_bar_chart(result)
+        self._render_verdict(inputs, result, steady)
         self._render_component_table(result)
+        self._render_summary(result)
         self._render_schedule_table(result)
         self._render_sensitivity_table(inputs)
+        self._chart_data = _ChartData(
+            curve=curve,
+            loan_cost=result.pv_loan_option,
+            wait_months=result.wait_months,
+            currency=result.currency,
+        )
+        self._draw_chart()
 
-    def _render_verdict(self, result: AnalysisResult) -> None:
+    @staticmethod
+    def _explain_error(exc: Exception) -> str:
+        """Turn Python's number-parsing errors into something a person can act on."""
+        text = str(exc)
+        if isinstance(exc, OverflowError) or "convert" in text or "invalid literal" in text:
+            return "One of the boxes is empty or isn't a usable number."
+        return text
+
+    def _render_verdict(
+        self, inputs: AnalysisInputs, result: AnalysisResult, steady: AnalysisResult
+    ) -> None:
         cur = result.currency
-        if result.net_total_advantage > 0.01:
-            bg = "#14532d"
-            amt = format_currency(result.net_total_advantage, cur, signed=True)
-            label = f"NET WORTH IT: Taking the loan saves {amt} (PV)"
-        elif result.net_total_advantage < -0.01:
-            bg = "#7f1d1d"
-            saved = format_currency(abs(result.net_total_advantage), cur)
-            loss = format_currency(result.net_total_advantage, cur, signed=True)
-            label = f"NOT WORTH IT: Waiting saves {saved} (loan loses {loss} PV)"
+        wait = _months(result.wait_months)
+        gap = _money(abs(result.net_total_advantage), cur)
+        if is_close_call(result):
+            title = "Too close to call"
+            subtitle = f"Buying now and waiting {wait} come out within {gap} of each other."
+        elif result.worth_it:
+            title = f"Buy now and save {gap}"
+            subtitle = f"The loan costs less than waiting {wait} and paying cash."
         else:
-            bg = "#334155"
-            label = "BREAK-EVEN: Loan and waiting have effectively equal present value"
+            title = f"Wait and save {gap}"
+            subtitle = f"Waiting {wait} and paying cash costs less than the loan."
+        self._verdict_title_var.set(title)
+        self._verdict_sub_var.set(subtitle)
 
-        be_rate = (
-            f"{result.break_even_loan_rate_pct:.2f}% APR"
-            if result.break_even_loan_rate_pct is not None
-            else "N/A"
-        )
-        be_trend = (
-            f"{result.break_even_component_trend_pct:+.2f}%/yr"
-            if result.break_even_component_trend_pct is not None
-            else "N/A"
-        )
-        fin_npv = format_currency(result.net_financial_advantage, cur, signed=True)
-        sub = (
-            f"Financial NPV: {fin_npv}  |  "
-            f"Eff. Import Tax: {result.effective_import_tax_rate_pct:.2f}%  |  "
-            f"Local Trend: {result.effective_component_cagr_pct:+.2f}%/yr  |  "
-            f"Break-Even APR: {be_rate}  |  "
-            f"Break-Even Global Trend: {be_trend}"
-        )
+        notes = ["Savings are in today's money."]
+        fx = inputs.fx_annual_depreciation_pct
+        if fx != 0.0:
+            currency_name = CURRENCY_PROFILES[cur].name.partition(" (")[0]
+            move = "weakening" if fx > 0.0 else "strengthening"
+            better = "buying now" if steady.worth_it else "waiting"
+            amount = _money(abs(steady.net_total_advantage), cur)
+            notes.append(
+                f"This assumes the {currency_name} keeps {move} {abs(fx):g}% a year. "
+                f"If it holds steady, {better} is {amount} cheaper."
+            )
+        if result.wait_months > MARKET_OUTLOOK_MONTHS:
+            notes.append(f"The price research only covers about {MARKET_OUTLOOK_MONTHS} months.")
+        self._verdict_note_var.set(" ".join(notes))
 
-        self._verdict_frame.config(bg=bg)
-        self._verdict_title_lbl.config(bg=bg)
-        self._verdict_sub_lbl.config(bg=bg)
-        self._verdict_title_var.set(label)
-        self._verdict_sub_var.set(sub)
-
-    def _render_summary(self, result: AnalysisResult) -> None:
-        cur = result.currency
-        self._summary_tree.delete(*self._summary_tree.get_children())
-        rows = (
-            (
-                "Base PC Components (Ex-Import Tax)",
-                format_currency(result.pc_base_price_today, cur),
-                format_currency(result.pc_base_price_future_nominal, cur),
-            ),
-            (
-                "Import Tax + Shipping & Clearance",
-                f"{format_currency(result.import_tax_today, cur)} + "
-                f"{format_currency(result.shipping_today, cur)}",
-                f"{format_currency(result.import_tax_future_nominal, cur)} + "
-                f"{format_currency(result.shipping_future_nominal, cur)}",
-            ),
-            (
-                "Total Landed PC Price",
-                format_currency(result.pc_price_today, cur),
-                format_currency(result.pc_price_future_nominal, cur),
-            ),
-            (
-                "Monthly Payment / Total Interest",
-                f"{format_currency(result.monthly_payment, cur)}/mo "
-                f"({format_currency(result.total_interest_nominal, cur)} int)",
-                format_currency(0.0, cur),
-            ),
-            (
-                "Total Nominal Outlay",
-                format_currency(result.total_outlay_loan_nominal, cur),
-                format_currency(result.pc_price_future_nominal, cur),
-            ),
-            (
-                "Discounted Present Value (PV) Cost",
-                format_currency(result.pv_loan_option, cur),
-                format_currency(result.pv_wait_option, cur),
-            ),
-            (
-                "Early-Use Value (PV) / Net Advantage",
-                f"+{format_currency(result.pv_early_use_benefit, cur)} early use",
-                f"Loan NPV: {format_currency(result.net_total_advantage, cur, signed=True)}",
-            ),
+        rate = result.break_even_loan_rate_pct
+        self._stat_vars["PC price today"].set(_money(result.pc_price_today, cur))
+        self._stat_vars["Monthly payment"].set(
+            _money(result.monthly_payment, cur) if result.monthly_payment > 0.0 else "None"
         )
-        for row in rows:
-            self._summary_tree.insert("", tk.END, values=row)
+        self._stat_vars["Loan interest"].set(_money(result.total_interest_nominal, cur))
+        self._stat_vars["Break-even APR"].set("None" if rate is None else f"{rate:.1f}%")
 
-    def _render_bar_chart(self, result: AnalysisResult) -> None:
-        cur = result.currency
+    def _draw_chart(self, hover_x: int | None = None) -> None:
+        """Draw the cost of waiting by month against the fixed cost of the loan."""
+        data = self._chart_data
         canvas = self._chart_canvas
         canvas.delete("all")
-        width = max(canvas.winfo_width(), 560)
-        max_val = max(result.pv_loan_option, result.pv_wait_option, 1.0)
-        bar_max_w = max(width - 280, 120)
+        if data is None or canvas.winfo_width() <= 1:
+            return
+        px = self._theme.px
+        small = self._theme.font(9)
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        left, right, top, bottom = px(84), width - px(32), px(62), height - px(34)
+        last = len(data.curve) - 1
+        low = min(*data.curve, data.loan_cost)
+        high = max(*data.curve, data.loan_cost)
+        step = _tick_step(max(high - low, high * 0.02, 1.0))
+        first_tick, last_tick = math.floor(low / step), math.ceil(high / step)
+        if first_tick == last_tick:
+            last_tick += 1
+        low, high = first_tick * step, last_tick * step
 
-        bars = (
-            ("Loan Option (PV Cost)", result.pv_loan_option, "#2563eb", 16),
-            ("Wait & Buy Later (PV Cost)", result.pv_wait_option, "#d97706", 50),
+        def x_at(month: float) -> float:
+            return left + (right - left) * month / last
+
+        def y_at(cost: float) -> float:
+            return bottom - (bottom - top) * (cost - low) / (high - low)
+
+        canvas.create_text(
+            px(16),
+            px(18),
+            anchor="w",
+            fill=ui.TEXT,
+            font=self._theme.font(10, bold=True),
+            text="Cost in today's money, by how long you wait",
         )
-        for label, value, color, y in bars:
-            bar_w = (value / max_val) * bar_max_w
-            canvas.create_text(10, y + 12, text=label, anchor="w", font=("Segoe UI", 9, "bold"))
-            canvas.create_rectangle(180, y, 180 + bar_w, y + 22, fill=color, outline="")
-            canvas.create_text(
-                188 + bar_w,
-                y + 11,
-                text=format_currency(value, cur),
-                anchor="w",
-                font=("Segoe UI", 9),
+        legend_x = px(16)
+        for color, label in ((ui.WAIT, "Wait and pay cash"), (ui.LOAN, "Buy now with loan")):
+            canvas.create_line(legend_x, px(40), legend_x + px(18), px(40), fill=color, width=px(2))
+            item = canvas.create_text(
+                legend_x + px(24), px(40), anchor="w", text=label, fill=ui.MUTED, font=small
             )
+            legend_x = canvas.bbox(item)[2] + px(18)
+        if last > MARKET_OUTLOOK_MONTHS:
+            canvas.create_line(
+                legend_x,
+                px(40),
+                legend_x + px(18),
+                px(40),
+                fill=ui.WAIT,
+                width=px(2),
+                dash=(px(4), px(3)),
+            )
+            canvas.create_text(
+                legend_x + px(24),
+                px(40),
+                anchor="w",
+                text="Beyond the price research",
+                fill=ui.MUTED,
+                font=small,
+            )
+
+        for tick in range(first_tick, last_tick + 1):
+            cost = tick * step
+            canvas.create_line(left, y_at(cost), right, y_at(cost), fill=ui.LINE)
+            canvas.create_text(
+                left - px(8),
+                y_at(cost),
+                anchor="e",
+                text=_money(cost, data.currency),
+                fill=ui.MUTED,
+                font=small,
+            )
+        month_step = max(1, -(-last // 48)) * 6
+        for month in range(0, last + 1, month_step):
+            canvas.create_text(
+                x_at(month),
+                bottom + px(14),
+                text="Now" if month == 0 else f"{month} mo",
+                fill=ui.MUTED,
+                font=small,
+            )
+
+        canvas.create_line(
+            left, y_at(data.loan_cost), right, y_at(data.loan_cost), fill=ui.LOAN, width=px(2)
+        )
+        points = [(x_at(month), y_at(cost)) for month, cost in enumerate(data.curve)]
+        split = min(MARKET_OUTLOOK_MONTHS, last)
+        canvas.create_line(points[: split + 1], fill=ui.WAIT, width=px(2))
+        if split < last:
+            canvas.create_line(points[split:], fill=ui.WAIT, width=px(2), dash=(px(4), px(3)))
+
+        month = data.wait_months
+        if hover_x is not None and left <= hover_x <= right:
+            month = round((hover_x - left) / (right - left) * last)
+        self._draw_chart_marker(x_at(month), y_at(data.curve[month]), top, bottom, month, data)
+
+    def _draw_chart_marker(
+        self, x: float, y: float, top: int, bottom: int, month: int, data: _ChartData
+    ) -> None:
+        """Mark one month on the waiting line and state its cost beside the title."""
+        px = self._theme.px
+        canvas = self._chart_canvas
+        radius = px(5)
+        canvas.create_line(x, top, x, bottom, fill=ui.DISABLED)
+        canvas.create_oval(
+            x - radius,
+            y - radius,
+            x + radius,
+            y + radius,
+            fill=ui.WAIT,
+            outline=ui.PANEL,
+            width=px(2),
+        )
+        when = "Pay cash now" if month == 0 else f"Wait {_months(month)}"
+        canvas.create_text(
+            canvas.winfo_width() - px(20),
+            px(18),
+            anchor="e",
+            text=(
+                f"{when}: {_money(data.curve[month], data.currency)}"
+                f"   Loan: {_money(data.loan_cost, data.currency)}"
+            ),
+            fill=ui.TEXT,
+            font=self._theme.font(9),
+        )
+
+    @staticmethod
+    def _fill_table(tree: ttk.Treeview, rows: list[tuple[str, ...]]) -> None:
+        tree.delete(*tree.get_children())
+        for row in rows:
+            tree.insert("", tk.END, values=row)
 
     def _render_component_table(self, result: AnalysisResult) -> None:
         cur = result.currency
-        self._comp_tree.delete(*self._comp_tree.get_children())
+        rows: list[tuple[str, ...]] = []
         for proj in result.component_projections:
-            self._comp_tree.insert(
-                "",
-                tk.END,
-                values=(
+            advantage = buy_now_advantage(result, proj)
+            if is_small_gap(advantage, proj.landed_price_today):
+                verdict = "About the same"
+            else:
+                choice = "Buy now" if advantage > 0.0 else "Wait"
+                verdict = f"{choice}, by {_money(abs(advantage), cur)}"
+            rows.append(
+                (
                     proj.name,
-                    format_currency(proj.base_price_today, cur),
-                    format_currency(proj.landed_price_today, cur),
-                    f"{proj.annual_trend_pct:+.1f}%",
-                    format_currency(proj.projected_landed_price, cur),
-                    format_currency(proj.price_change, cur, signed=True),
-                    format_currency(proj.discounted_future_price, cur),
-                ),
+                    _money(proj.landed_price_today, cur),
+                    _trend_text(proj.annual_trend_pct),
+                    _money(proj.projected_landed_price, cur),
+                    _money(proj.price_change, cur, signed=True),
+                    verdict,
+                )
             )
+        self._fill_table(self._comp_tree, rows)
+
+    def _render_summary(self, result: AnalysisResult) -> None:
+        cur = result.currency
+        pairs: tuple[tuple[str, float, float], ...] = (
+            ("Parts", result.pc_base_price_today, result.pc_base_price_future_nominal),
+            ("Import tax", result.import_tax_today, result.import_tax_future_nominal),
+            ("Shipping and clearance", result.shipping_today, result.shipping_future_nominal),
+            ("Loan interest", result.total_interest_nominal, 0.0),
+            ("Total paid", result.total_outlay_loan_nominal, result.pc_price_future_nominal),
+            ("PC use missed, in today's money", 0.0, result.pv_early_use_benefit),
+            (
+                "Total cost in today's money",
+                result.pv_loan_option,
+                result.pv_wait_option + result.pv_early_use_benefit,
+            ),
+        )
+        self._fill_table(
+            self._summary_tree,
+            [
+                (name, format_currency(loan, cur), format_currency(wait, cur))
+                for name, loan, wait in pairs
+            ],
+        )
 
     def _render_schedule_table(self, result: AnalysisResult) -> None:
-        cur = result.currency
-        self._sched_tree.delete(*self._sched_tree.get_children())
-        for entry in result.schedule:
-            self._sched_tree.insert(
-                "",
-                tk.END,
-                values=(
-                    entry.month,
-                    format_currency(entry.payment, cur),
-                    format_currency(entry.interest_portion, cur),
-                    format_currency(entry.principal_portion, cur),
-                    format_currency(entry.remaining_balance, cur),
-                    format_currency(entry.present_value, cur),
-                ),
-            )
+        def show(amount: float) -> str:
+            return format_currency(amount, result.currency)
+
+        self._fill_table(
+            self._sched_tree,
+            [
+                (
+                    str(entry.month),
+                    show(entry.payment),
+                    show(entry.interest_portion),
+                    show(entry.principal_portion),
+                    show(entry.remaining_balance),
+                    show(entry.present_value),
+                )
+                for entry in result.schedule
+            ],
+        )
 
     def _render_sensitivity_table(self, inputs: AnalysisInputs) -> None:
         cur = inputs.currency
-        self._sens_tree.delete(*self._sens_tree.get_children())
-        for apr in _SENSITIVITY_RATES:
+        rows: list[tuple[str, ...]] = []
+        for apr in sorted({*_SENSITIVITY_RATES, inputs.loan_annual_rate_pct}):
             sim = analyze_pc_loan(replace(inputs, loan_annual_rate_pct=apr))
-            verdict = "Worth It" if sim.worth_it else "Wait"
-            self._sens_tree.insert(
-                "",
-                tk.END,
-                values=(
-                    f"{apr:.1f}%",
-                    format_currency(sim.monthly_payment, cur),
-                    format_currency(sim.pv_loan_option, cur),
-                    format_currency(sim.net_total_advantage, cur, signed=True),
-                    verdict,
-                ),
+            choice = "Too close" if is_close_call(sim) else "Buy now" if sim.worth_it else "Wait"
+            rows.append(
+                (
+                    f"{apr:g}%",
+                    _money(sim.monthly_payment, cur),
+                    _money(sim.pv_loan_option, cur),
+                    _money(sim.net_total_advantage, cur, signed=True),
+                    choice,
+                )
             )
+        self._fill_table(self._sens_tree, rows)
 
 
 def launch_gui() -> None:
     """Create and run the desktop Tkinter application."""
+    ui.enable_high_dpi()
     root = tk.Tk()
     PCLoanDiscountApp(root)
     root.mainloop()

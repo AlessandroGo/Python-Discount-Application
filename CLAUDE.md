@@ -22,8 +22,9 @@ All tasks go through `make`. Prefer these over calling tools directly.
 
 ## Architecture
 - `src/pc_loan_discount/__main__.py`: CLI / GUI entry point (`python -m pc_loan_discount`)
-- `src/pc_loan_discount/models.py`: typed dataclasses, enums, and component trend presets
+- `src/pc_loan_discount/models.py`: typed dataclasses, enums, dated market research (`MARKET_SIGNALS`, with sources), and component trend presets
 - `src/pc_loan_discount/calculator.py`: pure financial discounting, loan schedules, PC price projection, and break-even math
+- `src/pc_loan_discount/theme.py`: colours, fonts, display scaling, and `ttk` styles
 - `src/pc_loan_discount/gui.py`: `tkinter` desktop interface (thin presentation layer calling `calculator`)
 - `tests/`: mirrors `src/pc_loan_discount/`
 

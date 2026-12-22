@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from enum import StrEnum
 
 
@@ -114,7 +115,7 @@ CURRENCY_PROFILES: dict[CurrencyCode, CurrencyProfile] = {
         code=CurrencyCode.USD,
         name="US Dollar (USD)",
         symbol="$",
-        zar_per_unit=18.5,
+        zar_per_unit=17.7,
         default_loan_rate_pct=12.0,
         default_discount_rate_pct=5.0,
         default_fx_depreciation_pct=0.0,
@@ -131,7 +132,7 @@ CURRENCY_PROFILES: dict[CurrencyCode, CurrencyProfile] = {
         code=CurrencyCode.EUR,
         name="Euro (EUR)",
         symbol="€",
-        zar_per_unit=20.0,
+        zar_per_unit=19.0,
         default_loan_rate_pct=9.5,
         default_discount_rate_pct=4.0,
         default_fx_depreciation_pct=0.0,
@@ -148,7 +149,7 @@ CURRENCY_PROFILES: dict[CurrencyCode, CurrencyProfile] = {
         code=CurrencyCode.GBP,
         name="British Pound (GBP)",
         symbol="£",
-        zar_per_unit=23.5,
+        zar_per_unit=22.6,
         default_loan_rate_pct=10.5,
         default_discount_rate_pct=4.5,
         default_fx_depreciation_pct=0.0,
@@ -293,71 +294,139 @@ def scale_components_for_currency(
     )
 
 
-DEFAULT_COMPONENTS: tuple[ComponentItem, ...] = (
-    ComponentItem(name="RAM (DDR5 32GB)", current_price=3200.0, annual_trend_pct=25.0),
-    ComponentItem(name="GPU", current_price=14500.0, annual_trend_pct=12.0),
-    ComponentItem(name="CPU", current_price=6500.0, annual_trend_pct=-3.0),
-    ComponentItem(name="NVMe SSD (2TB)", current_price=2900.0, annual_trend_pct=15.0),
-    ComponentItem(name="Motherboard / PSU / Case", current_price=7400.0, annual_trend_pct=3.0),
+@dataclass(frozen=True, slots=True)
+class MarketSignal:
+    """Researched 12-month price outlook for one part category.
+
+    `estimate_pct` is this app's own reading of the cited evidence, not a figure the source
+    published. Sources mostly forecast wholesale contract prices one or two quarters ahead.
+    """
+
+    part: str
+    estimate_pct: float
+    headline: str
+    evidence: str
+    source_name: str
+    source_url: str
+
+
+MARKET_OUTLOOK_DATE = date(2026, 12, 22)
+MARKET_OUTLOOK_MONTHS = 12
+MARKET_OUTLOOK_STALE_DAYS = 90
+
+RAM_SIGNAL = MarketSignal(
+    part="RAM",
+    estimate_pct=8.0,
+    headline="Still rising, but slowing",
+    evidence="Wholesale prices are forecast to level off in late 2027 and fall from 2028.",
+    source_name="TrendForce, 27 Nov 2026",
+    source_url="https://www.trendforce.com/presscenter/news/20261127-13327.html",
+)
+SSD_SIGNAL = MarketSignal(
+    part="SSD",
+    estimate_pct=-12.0,
+    headline="Turning down in 2027",
+    evidence="Wholesale flash is forecast to fall 0-5% in Q1 and keep falling. Shops lag behind.",
+    source_name="TrendForce, 19 Nov 2026",
+    source_url="https://www.trendforce.com/presscenter/news/20261119-13314.html",
+)
+GPU_SIGNAL = MarketSignal(
+    part="GPU",
+    estimate_pct=15.0,
+    headline="More increases expected",
+    evidence="A December Radeon rise was reportedly pushed to 2027 as video memory costs climb.",
+    source_name="PC Gamer, 21 Dec 2026",
+    source_url=(
+        "https://www.pcgamer.com/hardware/graphics-cards/its-a-christmas-miracle-the-last-amd-"
+        "gpu-price-hike-of-the-year-has-been-cancelled-to-save-more-misery-until-2027/"
+    ),
+)
+CPU_SIGNAL = MarketSignal(
+    part="CPU",
+    estimate_pct=5.0,
+    headline="Small rise possible",
+    evidence="Intel is reported to be planning about 10% in March. Intel has not confirmed it.",
+    source_name="Shattered.io",
+    source_url="https://shattered.io/intel-cpu-price-hike-march-2027/",
+)
+PLATFORM_SIGNAL = MarketSignal(
+    part="Board, PSU, case",
+    estimate_pct=6.0,
+    headline="Boards edging up",
+    evidence="Rising circuit board and copper costs are reported to be lifting motherboard prices.",
+    source_name="PC Central, 20 Nov 2026",
+    source_url=(
+        "https://pccentral.net/asus-b850-prices-jump-30-percent-japan-motherboard-"
+        "component-costs-rise-15-percent-q1-2027/"
+    ),
+)
+
+MARKET_SIGNALS: tuple[MarketSignal, ...] = (
+    RAM_SIGNAL,
+    SSD_SIGNAL,
+    GPU_SIGNAL,
+    CPU_SIGNAL,
+    PLATFORM_SIGNAL,
+)
+
+
+def market_outlook_is_stale(today: date) -> bool:
+    """Return whether the bundled market research is too old to rely on."""
+    return (today - MARKET_OUTLOOK_DATE).days > MARKET_OUTLOOK_STALE_DAYS
+
+
+def _build_with_trends(
+    *, ram: float, gpu: float, cpu: float, ssd: float, platform: float
+) -> tuple[ComponentItem, ...]:
+    """Return the reference mid-range build with the given annual trends.
+
+    RAM, GPU, CPU, and SSD prices are late 2026 US street prices before tax, converted at
+    R17.70 to the dollar. The motherboard, PSU, and case total is a rough allowance.
+    """
+    return (
+        ComponentItem(name="RAM (32GB DDR5)", current_price=9700.0, annual_trend_pct=ram),
+        ComponentItem(name="GPU (RTX 5070 class)", current_price=15900.0, annual_trend_pct=gpu),
+        ComponentItem(name="CPU (Ryzen 7 9700X)", current_price=4500.0, annual_trend_pct=cpu),
+        ComponentItem(name="SSD (2TB NVMe)", current_price=5000.0, annual_trend_pct=ssd),
+        ComponentItem(
+            name="Motherboard, PSU, case", current_price=7400.0, annual_trend_pct=platform
+        ),
+    )
+
+
+DEFAULT_COMPONENTS: tuple[ComponentItem, ...] = _build_with_trends(
+    ram=RAM_SIGNAL.estimate_pct,
+    gpu=GPU_SIGNAL.estimate_pct,
+    cpu=CPU_SIGNAL.estimate_pct,
+    ssd=SSD_SIGNAL.estimate_pct,
+    platform=PLATFORM_SIGNAL.estimate_pct,
 )
 
 
 MARKET_PRESETS: tuple[MarketPreset, ...] = (
     MarketPreset(
-        name="RAM & AI Supply Squeeze",
-        description="Tight DRAM/NAND and GPU supply pushing memory and graphics prices up.",
+        name="Current outlook (Dec 2026)",
+        description="Our 12-month estimates from the research shown above.",
         components=DEFAULT_COMPONENTS,
     ),
     MarketPreset(
-        name="Severe RAM & GPU Spike",
-        description="Sharp shortage scenario for memory, storage, and graphics cards.",
-        components=(
-            ComponentItem(name="RAM (DDR5 32GB)", current_price=3200.0, annual_trend_pct=38.0),
-            ComponentItem(name="GPU", current_price=14500.0, annual_trend_pct=25.0),
-            ComponentItem(name="CPU", current_price=6500.0, annual_trend_pct=5.0),
-            ComponentItem(name="NVMe SSD (2TB)", current_price=2900.0, annual_trend_pct=22.0),
-            ComponentItem(
-                name="Motherboard / PSU / Case", current_price=7400.0, annual_trend_pct=5.0
-            ),
-        ),
+        name="Memory and GPU spike",
+        description="What if: AI demand keeps memory short and graphics cards jump again.",
+        components=_build_with_trends(ram=25.0, gpu=35.0, cpu=10.0, ssd=5.0, platform=12.0),
     ),
     MarketPreset(
-        name="Moderate Inflation",
-        description="Steady single-digit hardware price drift across components.",
-        components=(
-            ComponentItem(name="RAM (DDR5 32GB)", current_price=3200.0, annual_trend_pct=8.0),
-            ComponentItem(name="GPU", current_price=14500.0, annual_trend_pct=6.0),
-            ComponentItem(name="CPU", current_price=6500.0, annual_trend_pct=2.0),
-            ComponentItem(name="NVMe SSD (2TB)", current_price=2900.0, annual_trend_pct=5.0),
-            ComponentItem(
-                name="Motherboard / PSU / Case", current_price=7400.0, annual_trend_pct=3.0
-            ),
-        ),
+        name="Memory eases early",
+        description="What if: RAM turns down in 2027 and SSD prices drop quickly.",
+        components=_build_with_trends(ram=-10.0, gpu=5.0, cpu=0.0, ssd=-25.0, platform=3.0),
     ),
     MarketPreset(
-        name="Normal Hardware Deflation",
-        description="Typical tech depreciation where waiting buys the same tier for less.",
-        components=(
-            ComponentItem(name="RAM (DDR5 32GB)", current_price=3200.0, annual_trend_pct=-8.0),
-            ComponentItem(name="GPU", current_price=14500.0, annual_trend_pct=-10.0),
-            ComponentItem(name="CPU", current_price=6500.0, annual_trend_pct=-10.0),
-            ComponentItem(name="NVMe SSD (2TB)", current_price=2900.0, annual_trend_pct=-12.0),
-            ComponentItem(
-                name="Motherboard / PSU / Case", current_price=7400.0, annual_trend_pct=-2.0
-            ),
-        ),
+        name="Normal yearly price drops",
+        description="What if: parts go back to getting cheaper every year.",
+        components=_build_with_trends(ram=-8.0, gpu=-10.0, cpu=-10.0, ssd=-12.0, platform=-2.0),
     ),
     MarketPreset(
-        name="Flat Prices (0% Trend)",
-        description="No global component price changes; isolates loan interest, FX, and taxes.",
-        components=(
-            ComponentItem(name="RAM (DDR5 32GB)", current_price=3200.0, annual_trend_pct=0.0),
-            ComponentItem(name="GPU", current_price=14500.0, annual_trend_pct=0.0),
-            ComponentItem(name="CPU", current_price=6500.0, annual_trend_pct=0.0),
-            ComponentItem(name="NVMe SSD (2TB)", current_price=2900.0, annual_trend_pct=0.0),
-            ComponentItem(
-                name="Motherboard / PSU / Case", current_price=7400.0, annual_trend_pct=0.0
-            ),
-        ),
+        name="Flat prices",
+        description="Part prices stay put, so only interest, currency, and tax matter.",
+        components=_build_with_trends(ram=0.0, gpu=0.0, cpu=0.0, ssd=0.0, platform=0.0),
     ),
 )
