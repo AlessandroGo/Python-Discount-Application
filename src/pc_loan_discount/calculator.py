@@ -21,6 +21,7 @@ _BISECTION_STEPS = 60
 _MAX_BREAK_EVEN_RATE_PCT = 500.0
 _MIN_BREAK_EVEN_TREND_PCT = -95.0
 _MAX_BREAK_EVEN_TREND_PCT = 500.0
+_CLOSE_CALL_SHARE = 0.01
 
 
 def compute_import_tax(base_value: float, config: ImportTaxConfig) -> float:
@@ -346,18 +347,64 @@ def project_components(
     return tuple(projections)
 
 
+def waiting_cost(inputs: AnalysisInputs, wait_months: int) -> float:
+    """Return today's-money cost of buying in `wait_months`, plus the PC use given up."""
+    fx_factor = (1.0 + inputs.fx_annual_depreciation_pct / 100.0) ** (wait_months / 12.0)
+    projections = project_components(
+        inputs.components,
+        wait_months,
+        inputs.discount_rate_pct,
+        inputs.import_tax,
+        inputs.fx_annual_depreciation_pct,
+    )
+    _, _, future_landed_total = compute_landed_total(
+        sum(proj.projected_base_price for proj in projections),
+        inputs.import_tax,
+        shipping_multiplier=fx_factor,
+    )
+    lost_use = sum(
+        discount_to_present(inputs.monthly_early_use_value, inputs.discount_rate_pct, month)
+        for month in range(1, wait_months + 1)
+    )
+    return (
+        discount_to_present(future_landed_total, inputs.discount_rate_pct, wait_months) + lost_use
+    )
+
+
+def waiting_cost_curve(inputs: AnalysisInputs, last_month: int) -> tuple[float, ...]:
+    """Return `waiting_cost` for every month from 0 (buy in cash today) to `last_month`."""
+    validate_inputs(inputs)
+    return tuple(waiting_cost(inputs, month) for month in range(last_month + 1))
+
+
+def buy_now_advantage(result: AnalysisResult, projection: ComponentProjection) -> float:
+    """Return how much financing one part today saves over buying it later, in today's money.
+
+    The loan's cost is shared between parts by price. Flat shipping and early use are left out
+    because they belong to the whole build.
+    """
+    loan_cost_ratio = result.pv_loan_option / result.pc_price_today
+    return projection.discounted_future_price - projection.landed_price_today * loan_cost_ratio
+
+
+def is_small_gap(advantage: float, price: float) -> bool:
+    """Return whether a gap is under 1% of the price, too small for these estimates to call."""
+    return abs(advantage) < price * _CLOSE_CALL_SHARE
+
+
+def is_close_call(result: AnalysisResult) -> bool:
+    """Return whether the loan and waiting cost practically the same."""
+    return is_small_gap(result.net_total_advantage, result.pc_price_today)
+
+
 def _evaluate_net_advantage(inputs: AnalysisInputs) -> float:
     """Fast helper computing net total advantage without recursive break-even solves."""
     wait_months = validate_inputs(inputs)
-    years = wait_months / 12.0
-    fx_factor = (1.0 + inputs.fx_annual_depreciation_pct / 100.0) ** years
-
     base_today = sum(item.current_price for item in inputs.components)
     _, _, landed_today = compute_landed_total(base_today, inputs.import_tax)
-    principal = landed_today - inputs.down_payment
 
     schedule = build_loan_schedule(
-        principal=principal,
+        principal=landed_today - inputs.down_payment,
         loan_annual_rate_pct=inputs.loan_annual_rate_pct,
         term_months=inputs.term_months,
         discount_rate_pct=inputs.discount_rate_pct,
@@ -366,27 +413,7 @@ def _evaluate_net_advantage(inputs: AnalysisInputs) -> float:
         simple_lump_sum=inputs.simple_lump_sum,
     )
     pv_loan_option = inputs.down_payment + sum(row.present_value for row in schedule)
-
-    projections = project_components(
-        inputs.components,
-        wait_months,
-        inputs.discount_rate_pct,
-        inputs.import_tax,
-        inputs.fx_annual_depreciation_pct,
-    )
-    future_base_total = sum(proj.projected_base_price for proj in projections)
-    _, _, future_landed_total = compute_landed_total(
-        future_base_total,
-        inputs.import_tax,
-        shipping_multiplier=fx_factor,
-    )
-    pv_wait_option = discount_to_present(future_landed_total, inputs.discount_rate_pct, wait_months)
-
-    pv_early_use = sum(
-        discount_to_present(inputs.monthly_early_use_value, inputs.discount_rate_pct, month)
-        for month in range(1, wait_months + 1)
-    )
-    return (pv_wait_option - pv_loan_option) + pv_early_use
+    return waiting_cost(inputs, wait_months) - pv_loan_option
 
 
 def find_break_even_loan_rate(inputs: AnalysisInputs) -> float | None:
