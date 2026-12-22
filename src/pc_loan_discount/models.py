@@ -90,6 +90,9 @@ class CurrencyProfile:
     tax_note: str
 
 
+# VAT included in the reference build's South African shop prices.
+SHOP_PRICE_VAT_PCT = 15.0
+
 CURRENCY_PROFILES: dict[CurrencyCode, CurrencyProfile] = {
     CurrencyCode.ZAR: CurrencyProfile(
         code=CurrencyCode.ZAR,
@@ -99,16 +102,17 @@ CURRENCY_PROFILES: dict[CurrencyCode, CurrencyProfile] = {
         default_loan_rate_pct=15.5,
         default_discount_rate_pct=8.5,
         default_fx_depreciation_pct=5.0,
+        # Off because the reference build uses local shop prices, which already include VAT.
         default_import_tax=ImportTaxConfig(
-            enabled=True,
+            enabled=False,
             vat_pct=15.0,
             customs_uplift_pct=10.0,
             customs_duty_pct=0.0,
             shipping_and_clearance_fee=1200.0,
         ),
         tax_note=(
-            "SARS import tax: 15% VAT on 110% ATV (16.5% effective on 0%-duty PC parts) "
-            "+ optional customs duty + courier clearance/shipping."
+            "For parts you import yourself, SARS charges 15% VAT on 110% of the value "
+            "(16.5% when there is no customs duty), plus any duty and courier fees."
         ),
     ),
     CurrencyCode.USD: CurrencyProfile(
@@ -176,7 +180,7 @@ class ComponentItem:
 
 @dataclass(frozen=True, slots=True)
 class MarketPreset:
-    """Named preset of realistic PC component prices (in ZAR) and annual trend assumptions."""
+    """Named preset of South African shop prices (in ZAR, with VAT) and annual trends."""
 
     name: str
     description: str
@@ -280,10 +284,13 @@ def scale_components_for_currency(
     components: tuple[ComponentItem, ...],
     currency: CurrencyCode,
 ) -> tuple[ComponentItem, ...]:
-    """Scale ZAR-denominated preset prices cleanly into the selected currency."""
-    divisor = CURRENCY_PROFILES[currency].zar_per_unit
-    if divisor == 1.0:
+    """Convert preset prices from ZAR shop prices into the selected currency.
+
+    South African VAT is removed for other currencies, because their profiles add local tax.
+    """
+    if currency == CurrencyCode.ZAR:
         return components
+    divisor = CURRENCY_PROFILES[currency].zar_per_unit * (1.0 + SHOP_PRICE_VAT_PCT / 100.0)
     return tuple(
         ComponentItem(
             name=item.name,
@@ -380,16 +387,24 @@ def _build_with_trends(
 ) -> tuple[ComponentItem, ...]:
     """Return the reference mid-range build with the given annual trends.
 
-    RAM, GPU, CPU, and SSD prices are late 2026 US street prices before tax, converted at
-    R17.70 to the dollar. The motherboard, PSU, and case total is a rough allowance.
+    Prices are rounded South African shop prices including VAT, looked up on 22 Dec 2026.
+    Some shop pages were saved copies up to three days old.
+      - RAM: between the cheapest in-stock DDR5-6000 kits at Evetech (R9,999) and Wootware
+        (R11,399).
+      - GPU: between the cheapest in-stock RTX 5070 at Evetech (R17,999) and the Gigabyte
+        Windforce OC at Wootware (R18,999).
+      - CPU: R6,399 at both Evetech and Wootware, without a cooler.
+      - SSD: WD Blue SN5100 at Evetech (R4,999).
+      - Motherboard, PSU, case: about R4,400 for a B850 ATX WiFi board (Evetech R4,299,
+        Wootware R4,579), R2,300 for a 750W Gold PSU, and R1,300 for a case (both Evetech).
     """
     return (
-        ComponentItem(name="RAM (32GB DDR5)", current_price=9700.0, annual_trend_pct=ram),
-        ComponentItem(name="GPU (RTX 5070 class)", current_price=15900.0, annual_trend_pct=gpu),
-        ComponentItem(name="CPU (Ryzen 7 9700X)", current_price=4500.0, annual_trend_pct=cpu),
+        ComponentItem(name="RAM (32GB DDR5)", current_price=10700.0, annual_trend_pct=ram),
+        ComponentItem(name="GPU (RTX 5070 class)", current_price=18500.0, annual_trend_pct=gpu),
+        ComponentItem(name="CPU (Ryzen 7 9700X)", current_price=6400.0, annual_trend_pct=cpu),
         ComponentItem(name="SSD (2TB NVMe)", current_price=5000.0, annual_trend_pct=ssd),
         ComponentItem(
-            name="Motherboard, PSU, case", current_price=7400.0, annual_trend_pct=platform
+            name="Motherboard, PSU, case", current_price=8000.0, annual_trend_pct=platform
         ),
     )
 
