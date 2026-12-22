@@ -42,9 +42,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Currency / locale preset (default: ZAR).",
     )
     parser.add_argument(
-        "--no-import-tax",
-        action="store_true",
-        help="Disable import tax & clearance fees (use if prices already include local VAT).",
+        "--import-tax",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Add import tax & clearance fees (default: off for ZAR, whose build uses local shop "
+            "prices that already include VAT; on elsewhere)."
+        ),
     )
     parser.add_argument(
         "--vat-pct",
@@ -124,13 +128,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Launch the desktop GUI, or print a CLI report when `--cli` is passed."""
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args = parser.parse_args(argv)
     if args.cli:
         currency = CurrencyCode(args.currency)
         profile = CURRENCY_PROFILES[currency]
         base_tax = profile.default_import_tax
+        tax_overrides = (args.vat_pct, args.uplift_pct, args.duty_pct, args.shipping_fee)
+        if (
+            args.import_tax is None
+            and not base_tax.enabled
+            and any(value is not None for value in tax_overrides)
+        ):
+            parser.error(f"import tax is off by default for {currency.value}; add --import-tax")
         import_tax = ImportTaxConfig(
-            enabled=not args.no_import_tax and base_tax.enabled,
+            enabled=base_tax.enabled if args.import_tax is None else args.import_tax,
             vat_pct=base_tax.vat_pct if args.vat_pct is None else args.vat_pct,
             customs_uplift_pct=(
                 base_tax.customs_uplift_pct if args.uplift_pct is None else args.uplift_pct

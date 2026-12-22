@@ -380,7 +380,7 @@ class PCLoanDiscountApp:
         ).grid(row=0, column=0, columnspan=2, sticky="w")
         ttk.Label(
             tab,
-            text="Turn this off if your part prices are local shelf prices.",
+            text="Leave this off for local shop prices, which already include VAT.",
             style="Muted.TLabel",
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, px(12)))
         self._tax_entries = (

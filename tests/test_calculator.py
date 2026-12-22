@@ -16,6 +16,7 @@ from pc_loan_discount.calculator import (
     format_text_report,
 )
 from pc_loan_discount.models import (
+    CURRENCY_PROFILES,
     DEFAULT_COMPONENTS,
     MARKET_PRESETS,
     AnalysisInputs,
@@ -305,6 +306,25 @@ def test_currency_formatting_and_scaling() -> None:
     assert scale_components_for_currency(DEFAULT_COMPONENTS, CurrencyCode.ZAR) == DEFAULT_COMPONENTS
 
 
+def test_default_shop_prices_are_not_taxed_twice() -> None:
+    shelf_total = sum(item.current_price for item in DEFAULT_COMPONENTS)
+    totals: dict[CurrencyCode, float] = {}
+    for currency in (CurrencyCode.ZAR, CurrencyCode.USD):
+        inputs = AnalysisInputs(
+            components=scale_components_for_currency(DEFAULT_COMPONENTS, currency),
+            loan_annual_rate_pct=15.5,
+            term_months=12,
+            discount_rate_pct=8.5,
+            currency=currency,
+            import_tax=CURRENCY_PROFILES[currency].default_import_tax,
+        )
+        totals[currency] = analyze_pc_loan(inputs).pc_price_today
+
+    assert totals[CurrencyCode.ZAR] == pytest.approx(shelf_total)
+    # Elsewhere, South African VAT comes off before the local 8% sales tax goes on.
+    assert totals[CurrencyCode.USD] == pytest.approx(shelf_total / 1.15 / 17.7 * 1.08, abs=5.0)
+
+
 def test_separate_wait_horizon_and_compounding_monotonicity() -> None:
     annual_r = effective_monthly_rate(12.0, CompoundingFrequency.ANNUALLY)
     monthly_r = effective_monthly_rate(12.0, CompoundingFrequency.MONTHLY)
@@ -358,7 +378,14 @@ def test_cli_report_defaults_to_zar_and_supports_other_currencies(
     zar_out = capsys.readouterr().out
     assert "(ZAR)" in zar_out
     assert "R" in zar_out
-    assert "Effective Import Tax:  16.50%" in zar_out
+    assert "Effective Import Tax:  0.00%" in zar_out
+
+    main(["--cli", "--import-tax"])
+    assert "Effective Import Tax:  16.50%" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit):
+        main(["--cli", "--duty-pct", "15"])
+    assert "add --import-tax" in capsys.readouterr().err
 
     main(["--cli", "--currency", "USD", "--no-import-tax"])
     usd_out = capsys.readouterr().out
